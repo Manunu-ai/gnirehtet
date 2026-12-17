@@ -19,6 +19,7 @@ pub const PARAM_SERIAL: u8 = 1;
 pub const PARAM_DNS_SERVERS: u8 = 1 << 1;
 pub const PARAM_ROUTES: u8 = 1 << 2;
 pub const PARAM_PORT: u8 = 1 << 3;
+pub const PARAM_WG_CONFIG: u8 = 1 << 4;
 
 pub const DEFAULT_PORT: u16 = 31416;
 
@@ -27,6 +28,7 @@ pub struct CommandLineArguments {
     dns_servers: Option<String>,
     routes: Option<String>,
     port: u16,
+    wg_config: Option<String>,
 }
 
 impl CommandLineArguments {
@@ -36,6 +38,7 @@ impl CommandLineArguments {
         let mut dns_servers = None;
         let mut routes = None;
         let mut port = 0;
+        let mut wg_config = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -70,6 +73,17 @@ impl CommandLineArguments {
                 } else {
                     return Err(String::from("Missing -p parameter"));
                 }
+            } else if (accepted_parameters & PARAM_WG_CONFIG) != 0
+                && ("-w" == arg || "--wg" == arg)
+            {
+                if wg_config.is_some() {
+                    return Err(String::from("WireGuard config already set"));
+                }
+                if let Some(value) = iter.next() {
+                    wg_config = Some(value.into());
+                } else {
+                    return Err(String::from("Missing -w parameter"));
+                }
             } else if (accepted_parameters & PARAM_SERIAL) != 0 && serial.is_none() {
                 serial = Some(arg);
             } else {
@@ -84,6 +98,7 @@ impl CommandLineArguments {
             dns_servers,
             routes,
             port,
+            wg_config,
         })
     }
 
@@ -101,6 +116,10 @@ impl CommandLineArguments {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn wg_config(&self) -> Option<&str> {
+        self.wg_config.as_deref()
     }
 }
 
@@ -177,5 +196,22 @@ mod tests {
     fn test_no_routes_parameter() {
         let raw_args = vec!["-r"];
         assert!(CommandLineArguments::parse(ACCEPT_ALL, raw_args).is_err());
+    }
+
+    #[test]
+    fn test_wg_config_parameter() {
+        let raw_args = vec!["-w", "wgcf-profile.conf"];
+        let args = CommandLineArguments::parse(ACCEPT_ALL | PARAM_WG_CONFIG, raw_args).unwrap();
+        assert_eq!("wgcf-profile.conf", args.wg_config().unwrap());
+    }
+
+    #[test]
+    fn test_wg_config_long_flag_and_missing_value() {
+        let raw_args = vec!["--wg", "my.conf", "myserial"];
+        let args = CommandLineArguments::parse(ACCEPT_ALL | PARAM_WG_CONFIG, raw_args).unwrap();
+        assert_eq!("my.conf", args.wg_config().unwrap());
+        assert_eq!("myserial", args.serial().unwrap());
+
+        assert!(CommandLineArguments::parse(ACCEPT_ALL | PARAM_WG_CONFIG, vec!["-w"]).is_err());
     }
 }

@@ -31,6 +31,8 @@ use super::packet_source::PacketSource;
 use super::router::Router;
 use super::selector::Selector;
 use super::stream_buffer::StreamBuffer;
+use super::wg_config::WgConfig;
+use super::wg_tunnel::WgTunnel;
 
 const TAG: &str = "Client";
 
@@ -42,6 +44,7 @@ pub struct Client {
     client_to_network: Ipv4PacketBuffer,
     network_to_client: StreamBuffer,
     router: Router,
+    wg_tunnel: Option<Rc<RefCell<WgTunnel>>>,
     close_listener: Box<dyn CloseListener<Client>>,
     closed: bool,
     pending_packet_sources: Vec<Rc<RefCell<dyn PacketSource>>>,
@@ -79,8 +82,16 @@ impl<'a> ClientChannel<'a> {
         selector: &mut Selector,
         ipv4_packet: &Ipv4Packet,
     ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
+        self.send_raw_to_client(selector, ipv4_packet.raw())
+    }
+
+    pub fn send_raw_to_client(
+        &mut self,
+        selector: &mut Selector,
+        raw_packet: &[u8],
+    ) -> io::Result<()> {
+        if raw_packet.len() <= self.network_to_client.remaining() {
+            self.network_to_client.read_from(raw_packet);
             self.update_interests(selector);
             Ok(())
         } else {
@@ -114,6 +125,7 @@ impl Client {
         selector: &mut Selector,
         stream: TcpStream,
         close_listener: Box<dyn CloseListener<Client>>,
+        wg_config: Option<&WgConfig>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         // on start, we are interested only in writing (we must first send the client id)
         let interests = Ready::writable();
@@ -125,6 +137,7 @@ impl Client {
             client_to_network: Ipv4PacketBuffer::new(),
             network_to_client: StreamBuffer::new(16 * MAX_PACKET_LENGTH),
             router: Router::new(),
+            wg_tunnel: None,
             closed: false,
             close_listener,
             pending_packet_sources: Vec::new(),
@@ -135,6 +148,11 @@ impl Client {
             let mut self_ref = rc.borrow_mut();
             // set client as router owner
             self_ref.router.set_client(Rc::downgrade(&rc));
+
+            if let Some(cfg) = wg_config {
+                let wg = WgTunnel::create(selector, Rc::downgrade(&rc), cfg)?;
+                self_ref.wg_tunnel = Some(wg);
+            }
 
             let rc2 = rc.clone();
             // must anotate selector type: https://stackoverflow.com/a/44004103/1987178
@@ -172,6 +190,9 @@ impl Client {
             warn!(target: TAG, "Cannot shutdown client socket");
         }
         self.router.clear(selector);
+        if let Some(ref wg) = self.wg_tunnel {
+            wg.borrow_mut().close(selector);
+        }
         self.close_listener.on_closed(self);
     }
 
@@ -258,8 +279,16 @@ impl Client {
         selector: &mut Selector,
         ipv4_packet: &Ipv4Packet,
     ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
+        self.send_raw_to_client(selector, ipv4_packet.raw())
+    }
+
+    pub fn send_raw_to_client(
+        &mut self,
+        selector: &mut Selector,
+        raw_packet: &[u8],
+    ) -> io::Result<()> {
+        if raw_packet.len() <= self.network_to_client.remaining() {
+            self.network_to_client.read_from(raw_packet);
             self.update_interests(selector);
             Ok(())
         } else {
@@ -304,15 +333,20 @@ impl Client {
 
     fn push_one_packet_to_network(&mut self, selector: &mut Selector) -> bool {
         match self.client_to_network.as_ipv4_packet() {
-            Some(ref packet) => {
+            Some(ref mut packet) => {
                 let mut client_channel = ClientChannel::new(
                     &mut self.network_to_client,
                     &self.stream,
                     self.token,
                     &mut self.interests,
                 );
-                self.router
-                    .send_to_network(selector, &mut client_channel, packet);
+                if let Some(ref wg) = self.wg_tunnel {
+                    wg.borrow_mut()
+                        .send_to_network(selector, &mut client_channel, packet);
+                } else {
+                    self.router
+                        .send_to_network(selector, &mut client_channel, packet);
+                }
                 true
             }
             None => false,
@@ -325,23 +359,24 @@ impl Client {
         for pending in vec.into_iter() {
             let consumed = {
                 let mut source = pending.borrow_mut();
-                let result = {
-                    let ipv4_packet = source
-                        .get()
-                        .expect("Unexpected pending source with no packet");
-                    self.send_to_client(selector, &ipv4_packet)
-                };
-                #[allow(clippy::match_wild_err_arm)]
-                match result {
-                    Ok(_) => {
-                        source.next(selector);
-                        true
-                    }
-                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => false,
-                    Err(_) => {
-                        panic!("Cannot send packet to client for unknown reason");
+                let mut all_consumed = true;
+                while let Some(ipv4_packet) = source.get() {
+                    let result = self.send_to_client(selector, &ipv4_packet);
+                    #[allow(clippy::match_wild_err_arm)]
+                    match result {
+                        Ok(_) => {
+                            source.next(selector);
+                        }
+                        Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            all_consumed = false;
+                            break;
+                        }
+                        Err(_) => {
+                            panic!("Cannot send packet to client for unknown reason");
+                        }
                     }
                 }
+                all_consumed
             };
             if !consumed {
                 // keep it pending
@@ -352,6 +387,12 @@ impl Client {
 
     pub fn clean_expired_connections(&mut self, selector: &mut Selector) {
         self.router.clean_expired_connections(selector);
+    }
+
+    pub fn tick_tunnel(&mut self) {
+        if let Some(ref wg) = self.wg_tunnel {
+            wg.borrow_mut().tick();
+        }
     }
 
     fn must_send_id(&self) -> bool {

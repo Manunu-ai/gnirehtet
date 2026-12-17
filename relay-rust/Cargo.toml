@@ -16,6 +16,8 @@ chrono = "0.4"    # for formatting timestamp in logs
 byteorder = "1.3" # for reading/writing binary
 rand = "0.7"      # for random TCP sequence number
 ctrlc = { version = "3.0", features = ["termination"] }     # for handling Ctrl+C
+boringtun = "0.7" # userspace WireGuard tunnel (sans-I/O)
+base64 = "0.22"   # for decoding WireGuard keys from .conf
 
 [profile.release]
 lto = true     # link-time optimization

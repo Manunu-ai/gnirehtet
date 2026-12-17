@@ -155,6 +155,7 @@ impl Command for RunCommand {
             | cli_args::PARAM_DNS_SERVERS
             | cli_args::PARAM_ROUTES
             | cli_args::PARAM_PORT
+            | cli_args::PARAM_WG_CONFIG
     }
 
     fn description(&self) -> &'static str {
@@ -171,6 +172,7 @@ impl Command for RunCommand {
             args.dns_servers(),
             args.routes(),
             args.port(),
+            args.wg_config(),
         )
     }
 }
@@ -181,7 +183,10 @@ impl Command for AutorunCommand {
     }
 
     fn accepted_parameters(&self) -> u8 {
-        cli_args::PARAM_DNS_SERVERS | cli_args::PARAM_ROUTES | cli_args::PARAM_PORT
+        cli_args::PARAM_DNS_SERVERS
+            | cli_args::PARAM_ROUTES
+            | cli_args::PARAM_PORT
+            | cli_args::PARAM_WG_CONFIG
     }
 
     fn description(&self) -> &'static str {
@@ -191,7 +196,12 @@ impl Command for AutorunCommand {
     }
 
     fn execute(&self, args: &CommandLineArguments) -> Result<(), CommandExecutionError> {
-        cmd_autorun(args.dns_servers(), args.routes(), args.port())
+        cmd_autorun(
+            args.dns_servers(),
+            args.routes(),
+            args.port(),
+            args.wg_config(),
+        )
     }
 }
 
@@ -328,7 +338,7 @@ impl Command for RelayCommand {
     }
 
     fn accepted_parameters(&self) -> u8 {
-        cli_args::PARAM_NONE | cli_args::PARAM_PORT
+        cli_args::PARAM_NONE | cli_args::PARAM_PORT | cli_args::PARAM_WG_CONFIG
     }
 
     fn description(&self) -> &'static str {
@@ -336,7 +346,7 @@ impl Command for RelayCommand {
     }
 
     fn execute(&self, args: &CommandLineArguments) -> Result<(), CommandExecutionError> {
-        cmd_relay(args.port())?;
+        cmd_relay(args.port(), args.wg_config())?;
         Ok(())
     }
 }
@@ -357,14 +367,34 @@ fn cmd_reinstall(serial: Option<&str>) -> Result<(), CommandExecutionError> {
     Ok(())
 }
 
+fn load_wg_config(
+    wg_config_path: Option<&str>,
+) -> Result<Option<relaylib::WgConfig>, CommandExecutionError> {
+    match wg_config_path {
+        Some(path) => {
+            let cfg = relaylib::WgConfig::from_file(path)?;
+            Ok(Some(cfg))
+        }
+        None => Ok(None),
+    }
+}
+
 fn cmd_run(
     serial: Option<&str>,
     dns_servers: Option<&str>,
     routes: Option<&str>,
     port: u16,
+    wg_config_path: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
+    let wg_config = load_wg_config(wg_config_path)?;
+    let wg_dns = wg_config
+        .as_ref()
+        .and_then(|c| c.dns_ipv4())
+        .map(String::from);
+    let effective_dns = dns_servers.or(wg_dns.as_deref());
+
     // start in parallel so that the relay server is ready when the client connects
-    async_start(serial, dns_servers, routes, port);
+    async_start(serial, effective_dns, routes, port);
 
     let ctrlc_serial = serial.map(String::from);
     ctrlc::set_handler(move || {
@@ -379,16 +409,24 @@ fn cmd_run(
     })
     .expect("Error setting Ctrl-C handler");
 
-    cmd_relay(port)
+    cmd_relay_with_wg(port, wg_config)
 }
 
 fn cmd_autorun(
     dns_servers: Option<&str>,
     routes: Option<&str>,
     port: u16,
+    wg_config_path: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
+    let wg_config = load_wg_config(wg_config_path)?;
+    let wg_dns = wg_config
+        .as_ref()
+        .and_then(|c| c.dns_ipv4())
+        .map(String::from);
+    let effective_dns = dns_servers.or(wg_dns.as_deref());
+
     {
-        let autostart_dns_servers = dns_servers.map(String::from);
+        let autostart_dns_servers = effective_dns.map(String::from);
         let autostart_routes = routes.map(String::from);
         thread::spawn(move || {
             let dns_servers = autostart_dns_servers.as_ref().map(String::as_ref);
@@ -399,7 +437,7 @@ fn cmd_autorun(
         });
     }
 
-    cmd_relay(port)
+    cmd_relay_with_wg(port, wg_config)
 }
 
 fn cmd_start(
@@ -479,9 +517,17 @@ fn cmd_tunnel(serial: Option<&str>, port: u16) -> Result<(), CommandExecutionErr
     )
 }
 
-fn cmd_relay(port: u16) -> Result<(), CommandExecutionError> {
+fn cmd_relay(port: u16, wg_config_path: Option<&str>) -> Result<(), CommandExecutionError> {
+    let wg_config = load_wg_config(wg_config_path)?;
+    cmd_relay_with_wg(port, wg_config)
+}
+
+fn cmd_relay_with_wg(
+    port: u16,
+    wg_config: Option<relaylib::WgConfig>,
+) -> Result<(), CommandExecutionError> {
     info!(target: TAG, "Starting relay server on port {}...", port);
-    relaylib::relay(port)?;
+    relaylib::relay_with_wg(port, wg_config)?;
     Ok(())
 }
 
@@ -604,6 +650,9 @@ fn append_command_usage(msg: &mut String, command: &dyn Command) {
     }
     if (accepted_parameters & cli_args::PARAM_ROUTES) != 0 {
         msg.push_str(" [-r ROUTE[,ROUTE2,...]]");
+    }
+    if (accepted_parameters & cli_args::PARAM_WG_CONFIG) != 0 {
+        msg.push_str(" [-w WG_CONF]");
     }
     msg.push('\n');
     for desc_line in command.description().split('\n') {

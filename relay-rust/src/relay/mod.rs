@@ -15,6 +15,7 @@
  */
 
 pub use self::relay::Relay;
+pub use self::wg_config::WgConfig;
 pub mod byte_buffer;
 
 mod binary;
@@ -43,3 +44,5 @@ mod transport_header;
 mod tunnel_server;
 mod udp_connection;
 mod udp_header;
+mod wg_config;
+mod wg_tunnel;

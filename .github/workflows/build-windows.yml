@@ -1,0 +1,41 @@
+name: Build gnirehtet (relay-rust Windows)
+
+on:
+  push:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            relay-rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('relay-rust/Cargo.toml', 'relay-rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit tests
+        working-directory: relay-rust
+        run: cargo test
+
+      - name: Build release binary
+        working-directory: relay-rust
+        run: cargo build --release
+
+      - name: Upload gnirehtet.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gnirehtet-windows-wg
+          path: relay-rust/target/release/gnirehtet.exe

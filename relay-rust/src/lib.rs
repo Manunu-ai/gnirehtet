@@ -16,10 +16,15 @@
 
 mod relay;
 pub use crate::relay::byte_buffer;
+pub use crate::relay::WgConfig;
 
 use crate::relay::Relay;
 use std::io;
 
 pub fn relay(port: u16) -> io::Result<()> {
     Relay::new(port).run()
+}
+
+pub fn relay_with_wg(port: u16, wg_config: Option<WgConfig>) -> io::Result<()> {
+    Relay::new_with_wg(port, wg_config).run()
 }

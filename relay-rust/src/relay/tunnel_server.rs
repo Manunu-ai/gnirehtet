@@ -25,6 +25,7 @@ use std::rc::{Rc, Weak};
 
 use super::client::Client;
 use super::selector::Selector;
+use super::wg_config::WgConfig;
 
 const TAG: &str = "TunnelServer";
 
@@ -33,16 +34,22 @@ pub struct TunnelServer {
     clients: Vec<Rc<RefCell<Client>>>,
     tcp_listener: TcpListener,
     next_client_id: u32,
+    wg_config: Option<WgConfig>,
 }
 
 impl TunnelServer {
-    pub fn create(port: u16, selector: &mut Selector) -> io::Result<Rc<RefCell<Self>>> {
+    pub fn create(
+        port: u16,
+        selector: &mut Selector,
+        wg_config: Option<WgConfig>,
+    ) -> io::Result<Rc<RefCell<Self>>> {
         let tcp_listener = Self::start_socket(port)?;
         let rc = Rc::new(RefCell::new(Self {
             self_weak: Weak::new(),
             clients: Vec::new(),
             tcp_listener,
             next_client_id: 0,
+            wg_config,
         }));
 
         // keep a shared reference to this
@@ -94,7 +101,13 @@ impl TunnelServer {
                 );
             }
         });
-        let client = Client::create(client_id, selector, stream, on_client_closed)?;
+        let client = Client::create(
+            client_id,
+            selector,
+            stream,
+            on_client_closed,
+            self.wg_config.as_ref(),
+        )?;
         self.clients.push(client);
         info!(target: TAG, "Client #{} connected", client_id);
         Ok(())
@@ -116,6 +129,12 @@ impl TunnelServer {
     pub fn clean_up(&mut self, selector: &mut Selector) {
         for client in &self.clients {
             client.borrow_mut().clean_expired_connections(selector);
+        }
+    }
+
+    pub fn tick_tunnels(&mut self) {
+        for client in &self.clients {
+            client.borrow_mut().tick_tunnel();
         }
     }
 }
