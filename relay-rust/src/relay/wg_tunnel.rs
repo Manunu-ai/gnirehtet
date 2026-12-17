@@ -324,7 +324,7 @@ fn clamp_tcp_syn_mss(ipv4_packet: &mut Ipv4Packet, max_mss: u16) {
     if max_mss == 0 {
         return;
     }
-    let (_, transport) = ipv4_packet.split_mut();
+    let (_, mut transport) = ipv4_packet.split_mut();
     if let Some((TransportHeaderMut::Tcp(ref mut tcp_header), _)) = transport {
         if tcp_header.is_syn() {
             let hdr_len = tcp_header.header_length() as usize;
