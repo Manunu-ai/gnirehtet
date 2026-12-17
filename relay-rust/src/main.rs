@@ -29,6 +29,8 @@ use crate::adb_monitor::AdbMonitor;
 use crate::cli_args::CommandLineArguments;
 use crate::execution_error::{Cmd, CommandExecutionError, ProcessIoError, ProcessStatusError};
 use std::env;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::process::{self, exit};
 use std::thread;
 use std::time::Duration;
@@ -156,6 +158,7 @@ impl Command for RunCommand {
             | cli_args::PARAM_ROUTES
             | cli_args::PARAM_PORT
             | cli_args::PARAM_WG_CONFIG
+            | cli_args::PARAM_SOCKS_PROXY
     }
 
     fn description(&self) -> &'static str {
@@ -173,6 +176,7 @@ impl Command for RunCommand {
             args.routes(),
             args.port(),
             args.wg_config(),
+            args.socks_proxy(),
         )
     }
 }
@@ -187,6 +191,7 @@ impl Command for AutorunCommand {
             | cli_args::PARAM_ROUTES
             | cli_args::PARAM_PORT
             | cli_args::PARAM_WG_CONFIG
+            | cli_args::PARAM_SOCKS_PROXY
     }
 
     fn description(&self) -> &'static str {
@@ -201,6 +206,7 @@ impl Command for AutorunCommand {
             args.routes(),
             args.port(),
             args.wg_config(),
+            args.socks_proxy(),
         )
     }
 }
@@ -338,7 +344,10 @@ impl Command for RelayCommand {
     }
 
     fn accepted_parameters(&self) -> u8 {
-        cli_args::PARAM_NONE | cli_args::PARAM_PORT | cli_args::PARAM_WG_CONFIG
+        cli_args::PARAM_NONE
+            | cli_args::PARAM_PORT
+            | cli_args::PARAM_WG_CONFIG
+            | cli_args::PARAM_SOCKS_PROXY
     }
 
     fn description(&self) -> &'static str {
@@ -346,7 +355,7 @@ impl Command for RelayCommand {
     }
 
     fn execute(&self, args: &CommandLineArguments) -> Result<(), CommandExecutionError> {
-        cmd_relay(args.port(), args.wg_config())?;
+        cmd_relay(args.port(), args.wg_config(), args.socks_proxy())?;
         Ok(())
     }
 }
@@ -379,14 +388,51 @@ fn load_wg_config(
     }
 }
 
+fn parse_socks_proxy(
+    socks_proxy: Option<&str>,
+) -> Result<Option<SocketAddr>, CommandExecutionError> {
+    match socks_proxy {
+        Some(raw) => {
+            let addr = raw
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Could not resolve SOCKS5 proxy address: {}", raw),
+                    )
+                })?;
+            Ok(Some(addr))
+        }
+        None => Ok(None),
+    }
+}
+
+fn validate_tunnel_options(
+    wg_config_path: Option<&str>,
+    socks_proxy_raw: Option<&str>,
+) -> Result<(), CommandExecutionError> {
+    if wg_config_path.is_some() && socks_proxy_raw.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot combine -w (--wg) and -x (--socks)",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn cmd_run(
     serial: Option<&str>,
     dns_servers: Option<&str>,
     routes: Option<&str>,
     port: u16,
     wg_config_path: Option<&str>,
+    socks_proxy_raw: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
+    validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
+    let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
     let wg_dns = wg_config
         .as_ref()
         .and_then(|c| c.dns_ipv4())
@@ -409,7 +455,7 @@ fn cmd_run(
     })
     .expect("Error setting Ctrl-C handler");
 
-    cmd_relay_with_wg(port, wg_config)
+    cmd_relay_with_options(port, wg_config, socks_proxy)
 }
 
 fn cmd_autorun(
@@ -417,8 +463,11 @@ fn cmd_autorun(
     routes: Option<&str>,
     port: u16,
     wg_config_path: Option<&str>,
+    socks_proxy_raw: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
+    validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
+    let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
     let wg_dns = wg_config
         .as_ref()
         .and_then(|c| c.dns_ipv4())
@@ -437,7 +486,7 @@ fn cmd_autorun(
         });
     }
 
-    cmd_relay_with_wg(port, wg_config)
+    cmd_relay_with_options(port, wg_config, socks_proxy)
 }
 
 fn cmd_start(
@@ -517,17 +566,34 @@ fn cmd_tunnel(serial: Option<&str>, port: u16) -> Result<(), CommandExecutionErr
     )
 }
 
-fn cmd_relay(port: u16, wg_config_path: Option<&str>) -> Result<(), CommandExecutionError> {
+fn cmd_relay(
+    port: u16,
+    wg_config_path: Option<&str>,
+    socks_proxy_raw: Option<&str>,
+) -> Result<(), CommandExecutionError> {
+    validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
-    cmd_relay_with_wg(port, wg_config)
+    let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
+    cmd_relay_with_options(port, wg_config, socks_proxy)
 }
 
-fn cmd_relay_with_wg(
+fn cmd_relay_with_options(
     port: u16,
     wg_config: Option<relaylib::WgConfig>,
+    socks_proxy: Option<SocketAddr>,
 ) -> Result<(), CommandExecutionError> {
-    info!(target: TAG, "Starting relay server on port {}...", port);
-    relaylib::relay_with_wg(port, wg_config)?;
+    if let Some(proxy) = socks_proxy {
+        info!(
+            target: TAG,
+            "Starting relay server on port {} (SOCKS5 proxy {})...",
+            port,
+            proxy
+        );
+        relaylib::relay_with_socks(port, Some(proxy))?;
+    } else {
+        info!(target: TAG, "Starting relay server on port {}...", port);
+        relaylib::relay_with_wg(port, wg_config)?;
+    }
     Ok(())
 }
 
@@ -653,6 +719,9 @@ fn append_command_usage(msg: &mut String, command: &dyn Command) {
     }
     if (accepted_parameters & cli_args::PARAM_WG_CONFIG) != 0 {
         msg.push_str(" [-w WG_CONF]");
+    }
+    if (accepted_parameters & cli_args::PARAM_SOCKS_PROXY) != 0 {
+        msg.push_str(" [-x HOST:PORT]");
     }
     msg.push('\n');
     for desc_line in command.description().split('\n') {

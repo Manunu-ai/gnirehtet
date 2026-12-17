@@ -21,6 +21,7 @@ use rand::random;
 use std::cell::RefCell;
 use std::cmp;
 use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::num::Wrapping;
 use std::rc::{Rc, Weak};
 
@@ -32,6 +33,7 @@ use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
 use super::packet_source::PacketSource;
 use super::packetizer::Packetizer;
 use super::selector::Selector;
+use super::socks5::{self, SocksReplyParser};
 use super::stream_buffer::StreamBuffer;
 use super::tcp_header::{self, TcpHeader, TcpHeaderMut};
 use super::transport_header::{TransportHeader, TransportHeaderMut};
@@ -55,6 +57,31 @@ pub struct TcpConnection {
     packet_for_client_length: Option<u16>,
     closed: bool,
     tcb: Tcb,
+    socks_state: SocksTcpState,
+}
+
+enum SocksTcpState {
+    Disabled,
+    SendGreeting {
+        pos: usize,
+    },
+    RecvMethod {
+        buf: [u8; 2],
+        pos: usize,
+    },
+    SendConnect {
+        buf: [u8; 10],
+        pos: usize,
+    },
+    RecvConnectReply {
+        parser: SocksReplyParser,
+    },
+}
+
+impl SocksTcpState {
+    fn is_pending(&self) -> bool {
+        !matches!(self, SocksTcpState::Disabled)
+    }
 }
 
 // Transport Control Block
@@ -138,9 +165,20 @@ impl TcpConnection {
         client: Weak<RefCell<Client>>,
         ipv4_header: Ipv4Header,
         transport_header: TransportHeader,
+        socks_proxy: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         cx_info!(target: TAG, id, "Open");
-        let stream = Self::create_stream(&id)?;
+        let dst = id.rewritten_destination();
+        let use_socks = socks_proxy.filter(|_| !dst.ip().is_loopback());
+        let stream = match use_socks {
+            Some(proxy_addr) => TcpStream::connect(&proxy_addr)?,
+            None => Self::create_stream(&id)?,
+        };
+        let socks_state = if use_socks.is_some() {
+            SocksTcpState::SendGreeting { pos: 0 }
+        } else {
+            SocksTcpState::Disabled
+        };
 
         let tcp_header = Self::tcp_header_of_transport(transport_header);
 
@@ -176,6 +214,7 @@ impl TcpConnection {
             packet_for_client_length: None,
             closed: false,
             tcb: Tcb::new(),
+            socks_state,
         }));
 
         {
@@ -221,22 +260,29 @@ impl TcpConnection {
         if !self.closed {
             let ready = event.readiness();
             if ready.is_readable() || ready.is_writable() {
-                if ready.is_writable() {
-                    if self.tcb.state == TcpState::SynSent {
-                        // writable is first triggered when the stream is connected
-                        self.process_connect(selector);
-                    } else {
-                        self.process_send(selector)?;
+                if self.tcb.state == TcpState::SynSent && self.socks_state.is_pending() {
+                    self.process_socks_handshake(selector);
+                } else {
+                    if ready.is_writable() {
+                        if self.tcb.state == TcpState::SynSent {
+                            // writable is first triggered when the stream is connected
+                            self.process_connect(selector);
+                        } else {
+                            self.process_send(selector)?;
+                        }
                     }
-                }
-                if !self.closed && ready.is_readable() {
-                    self.process_receive(selector)?;
+                    if !self.closed && ready.is_readable() {
+                        self.process_receive(selector)?;
+                    }
                 }
                 if !self.closed {
                     self.update_interests(selector);
                 }
             } else {
                 cx_debug!(target: TAG, self.id, "received ready = {:?}", ready);
+                if self.tcb.state == TcpState::SynSent {
+                    self.send_empty_packet_to_client(selector, tcp_header::FLAG_RST);
+                }
                 // error or hup
                 self.close(selector);
             }
@@ -369,6 +415,68 @@ impl TcpConnection {
         cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
         self.send_empty_packet_to_client(selector, tcp_header::FLAG_SYN | tcp_header::FLAG_ACK);
         self.tcb.sequence_number += Wrapping(1); // SYN counts for 1 byte
+    }
+
+    fn process_socks_handshake(&mut self, selector: &mut Selector) {
+        let dst: SocketAddrV4 = self.id.rewritten_destination();
+        let result: io::Result<bool> = (|| loop {
+            match &mut self.socks_state {
+                SocksTcpState::Disabled => return Ok(true),
+                SocksTcpState::SendGreeting { pos } => {
+                    socks5::write_nonblocking(&mut self.stream, &socks5::GREETING, pos)?;
+                    self.socks_state = SocksTcpState::RecvMethod {
+                        buf: [0; 2],
+                        pos: 0,
+                    };
+                }
+                SocksTcpState::RecvMethod { buf, pos } => {
+                    socks5::read_exact_nonblocking(&mut self.stream, buf, pos, 2)?;
+                    if buf[0] != socks5::VERSION || buf[1] != socks5::METHOD_NO_AUTH {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "SOCKS5 rejected no-auth greeting: {:02x} {:02x}",
+                                buf[0], buf[1]
+                            ),
+                        ));
+                    }
+                    self.socks_state = SocksTcpState::SendConnect {
+                        buf: socks5::build_request(socks5::CMD_CONNECT, dst),
+                        pos: 0,
+                    };
+                }
+                SocksTcpState::SendConnect { buf, pos } => {
+                    socks5::write_nonblocking(&mut self.stream, buf, pos)?;
+                    self.socks_state = SocksTcpState::RecvConnectReply {
+                        parser: SocksReplyParser::new(),
+                    };
+                }
+                SocksTcpState::RecvConnectReply { parser } => {
+                    if parser.read_reply(&mut self.stream)?.is_some() {
+                        self.socks_state = SocksTcpState::Disabled;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+            }
+        })();
+
+        match result {
+            Ok(true) => self.process_connect(selector),
+            Ok(false) => (),
+            Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => (),
+            Err(err) => {
+                cx_error!(
+                    target: TAG,
+                    self.id,
+                    "SOCKS5 TCP handshake failed: [{:?}] {}",
+                    err.kind(),
+                    err
+                );
+                self.send_empty_packet_to_client(selector, tcp_header::FLAG_RST);
+                self.close(selector);
+            }
+        }
     }
 
     fn send_to_client(
@@ -734,8 +842,14 @@ impl TcpConnection {
         assert!(!self.closed);
         let mut ready = Ready::empty();
         if self.tcb.state == TcpState::SynSent {
-            // waiting for connectable
-            ready = Ready::writable()
+            ready = match self.socks_state {
+                SocksTcpState::Disabled
+                | SocksTcpState::SendGreeting { .. }
+                | SocksTcpState::SendConnect { .. } => Ready::writable(),
+                SocksTcpState::RecvMethod { .. } | SocksTcpState::RecvConnectReply { .. } => {
+                    Ready::readable()
+                }
+            };
         } else {
             if self.may_read() {
                 ready |= Ready::readable()

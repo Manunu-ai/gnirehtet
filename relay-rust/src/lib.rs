@@ -20,6 +20,7 @@ pub use crate::relay::WgConfig;
 
 use crate::relay::Relay;
 use std::io;
+use std::net::SocketAddr;
 
 pub fn relay(port: u16) -> io::Result<()> {
     Relay::new(port).run()
@@ -27,4 +28,8 @@ pub fn relay(port: u16) -> io::Result<()> {
 
 pub fn relay_with_wg(port: u16, wg_config: Option<WgConfig>) -> io::Result<()> {
     Relay::new_with_wg(port, wg_config).run()
+}
+
+pub fn relay_with_socks(port: u16, socks_proxy: Option<SocketAddr>) -> io::Result<()> {
+    Relay::new_with_options(port, None, socks_proxy).run()
 }

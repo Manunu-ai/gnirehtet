@@ -17,6 +17,7 @@
 use log::*;
 use std::cell::RefCell;
 use std::io;
+use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
 
 use super::binary;
@@ -34,13 +35,15 @@ pub struct Router {
     client: Weak<RefCell<Client>>,
     // there are typically only few connections per client, HashMap would be less efficient
     connections: Vec<Rc<RefCell<dyn Connection>>>,
+    socks_proxy: Option<SocketAddr>,
 }
 
 impl Router {
-    pub fn new() -> Self {
+    pub fn new(socks_proxy: Option<SocketAddr>) -> Self {
         Self {
             client: Weak::new(),
             connections: Vec::new(),
+            socks_proxy,
         }
     }
 
@@ -103,8 +106,13 @@ impl Router {
         let index = match self.find_index(&id) {
             Some(index) => index,
             None => {
-                let connection =
-                    Self::create_connection(selector, id, self.client.clone(), ipv4_packet)?;
+                let connection = Self::create_connection(
+                    selector,
+                    id,
+                    self.client.clone(),
+                    ipv4_packet,
+                    self.socks_proxy,
+                )?;
                 let index = self.connections.len();
                 self.connections.push(connection);
                 index
@@ -118,6 +126,7 @@ impl Router {
         id: ConnectionId,
         client: Weak<RefCell<Client>>,
         ipv4_packet: &Ipv4Packet,
+        socks_proxy: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<dyn Connection>>> {
         let (ipv4_header, transport_header) = ipv4_packet.headers();
         let transport_header = transport_header.expect("No transport");
@@ -128,6 +137,7 @@ impl Router {
                 client,
                 ipv4_header,
                 transport_header,
+                socks_proxy,
             )?),
             Protocol::Udp => Ok(UdpConnection::create(
                 selector,
@@ -135,6 +145,7 @@ impl Router {
                 client,
                 ipv4_header,
                 transport_header,
+                socks_proxy,
             )?),
             p => Err(io::Error::new(
                 io::ErrorKind::Other,

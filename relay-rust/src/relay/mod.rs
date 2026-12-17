@@ -37,6 +37,7 @@ mod packetizer;
 mod relay;
 mod router;
 mod selector;
+mod socks5;
 mod stream_buffer;
 mod tcp_connection;
 mod tcp_header;

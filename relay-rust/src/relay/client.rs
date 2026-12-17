@@ -20,7 +20,7 @@ use mio::{Event, PollOpt, Ready, Token};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::mem;
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddr};
 use std::rc::Rc;
 
 use super::binary;
@@ -126,6 +126,7 @@ impl Client {
         stream: TcpStream,
         close_listener: Box<dyn CloseListener<Client>>,
         wg_config: Option<&WgConfig>,
+        socks_proxy: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         // on start, we are interested only in writing (we must first send the client id)
         let interests = Ready::writable();
@@ -136,7 +137,7 @@ impl Client {
             token: Token(0), // default value, will be set afterwards
             client_to_network: Ipv4PacketBuffer::new(),
             network_to_client: StreamBuffer::new(16 * MAX_PACKET_LENGTH),
-            router: Router::new(),
+            router: Router::new(socks_proxy),
             wg_tunnel: None,
             closed: false,
             close_listener,

@@ -20,6 +20,7 @@ use mio::Events;
 use std::cell::RefCell;
 use std::cmp::max;
 use std::io;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ const WG_TICK_INTERVAL_MS: u64 = 250;
 pub struct Relay {
     port: u16,
     wg_config: Option<WgConfig>,
+    socks_proxy: Option<SocketAddr>,
 }
 
 impl Relay {
@@ -42,17 +44,38 @@ impl Relay {
         Self {
             port,
             wg_config: None,
+            socks_proxy: None,
         }
     }
 
     pub fn new_with_wg(port: u16, wg_config: Option<WgConfig>) -> Self {
-        Self { port, wg_config }
+        Self {
+            port,
+            wg_config,
+            socks_proxy: None,
+        }
+    }
+
+    pub fn new_with_options(
+        port: u16,
+        wg_config: Option<WgConfig>,
+        socks_proxy: Option<SocketAddr>,
+    ) -> Self {
+        Self {
+            port,
+            wg_config,
+            socks_proxy,
+        }
     }
 
     pub fn run(&self) -> io::Result<()> {
         let mut selector = Selector::create().unwrap();
-        let tunnel_server =
-            TunnelServer::create(self.port, &mut selector, self.wg_config.clone())?;
+        let tunnel_server = TunnelServer::create(
+            self.port,
+            &mut selector,
+            self.wg_config.clone(),
+            self.socks_proxy,
+        )?;
         info!(target: TAG, "Relay server started");
         self.poll_loop(&mut selector, &tunnel_server)
     }

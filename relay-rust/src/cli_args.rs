@@ -20,6 +20,7 @@ pub const PARAM_DNS_SERVERS: u8 = 1 << 1;
 pub const PARAM_ROUTES: u8 = 1 << 2;
 pub const PARAM_PORT: u8 = 1 << 3;
 pub const PARAM_WG_CONFIG: u8 = 1 << 4;
+pub const PARAM_SOCKS_PROXY: u8 = 1 << 5;
 
 pub const DEFAULT_PORT: u16 = 31416;
 
@@ -29,6 +30,7 @@ pub struct CommandLineArguments {
     routes: Option<String>,
     port: u16,
     wg_config: Option<String>,
+    socks_proxy: Option<String>,
 }
 
 impl CommandLineArguments {
@@ -39,6 +41,7 @@ impl CommandLineArguments {
         let mut routes = None;
         let mut port = 0;
         let mut wg_config = None;
+        let mut socks_proxy = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -84,6 +87,17 @@ impl CommandLineArguments {
                 } else {
                     return Err(String::from("Missing -w parameter"));
                 }
+            } else if (accepted_parameters & PARAM_SOCKS_PROXY) != 0
+                && ("-x" == arg || "--socks" == arg)
+            {
+                if socks_proxy.is_some() {
+                    return Err(String::from("SOCKS5 proxy already set"));
+                }
+                if let Some(value) = iter.next() {
+                    socks_proxy = Some(value.into());
+                } else {
+                    return Err(String::from("Missing -x parameter"));
+                }
             } else if (accepted_parameters & PARAM_SERIAL) != 0 && serial.is_none() {
                 serial = Some(arg);
             } else {
@@ -99,6 +113,7 @@ impl CommandLineArguments {
             routes,
             port,
             wg_config,
+            socks_proxy,
         })
     }
 
@@ -120,6 +135,10 @@ impl CommandLineArguments {
 
     pub fn wg_config(&self) -> Option<&str> {
         self.wg_config.as_deref()
+    }
+
+    pub fn socks_proxy(&self) -> Option<&str> {
+        self.socks_proxy.as_deref()
     }
 }
 
@@ -213,5 +232,20 @@ mod tests {
         assert_eq!("myserial", args.serial().unwrap());
 
         assert!(CommandLineArguments::parse(ACCEPT_ALL | PARAM_WG_CONFIG, vec!["-w"]).is_err());
+    }
+
+    #[test]
+    fn test_socks_proxy_parameter() {
+        let raw_args = vec!["-x", "127.0.0.1:1080"];
+        let args = CommandLineArguments::parse(ACCEPT_ALL | PARAM_SOCKS_PROXY, raw_args).unwrap();
+        assert_eq!("127.0.0.1:1080", args.socks_proxy().unwrap());
+
+        let raw_args_long = vec!["--socks", "127.0.0.1:9050", "myserial"];
+        let args_long =
+            CommandLineArguments::parse(ACCEPT_ALL | PARAM_SOCKS_PROXY, raw_args_long).unwrap();
+        assert_eq!("127.0.0.1:9050", args_long.socks_proxy().unwrap());
+        assert_eq!("myserial", args_long.serial().unwrap());
+
+        assert!(CommandLineArguments::parse(ACCEPT_ALL | PARAM_SOCKS_PROXY, vec!["-x"]).is_err());
     }
 }
