@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+use blake2::digest::{FixedOutput, KeyInit, Update};
+use blake2::{Blake2s256, Blake2sMac, Digest};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use byteorder::{BigEndian, ByteOrder};
@@ -58,6 +60,7 @@ pub struct WgTunnel {
     wg_local_ip: u32,
     mtu: u16,
     reserved: Option<[u8; 3]>,
+    mac1_key: [u8; 32],
     tunn: Tunn,
     pending_to_client: VecDeque<Vec<u8>>,
     pending_source_registered: bool,
@@ -80,7 +83,9 @@ impl WgTunnel {
         rx_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
         let private_key = StaticSecret::from(config.private_key());
-        let peer_public = PublicKey::from(config.peer_public_key());
+        let peer_public_bytes = config.peer_public_key();
+        let peer_public = PublicKey::from(peer_public_bytes);
+        let mac1_key = compute_mac1_key(&peer_public_bytes);
         let tunn = Tunn::new(
             private_key,
             peer_public,
@@ -137,6 +142,7 @@ impl WgTunnel {
             wg_local_ip: config.local_ipv4_u32(),
             mtu: config.mtu(),
             reserved: config.reserved(),
+            mac1_key,
             tunn,
             pending_to_client: VecDeque::new(),
             pending_source_registered: false,
@@ -260,7 +266,7 @@ impl WgTunnel {
                     src
                 );
             }
-            if self.reserved.is_some() && datagram.len() >= 4 {
+            if self.reserved.is_some() && datagram.len() >= 4 && datagram[0] == 4 {
                 datagram[1] = 0;
                 datagram[2] = 0;
                 datagram[3] = 0;
@@ -361,11 +367,15 @@ impl WgTunnel {
             );
         }
         let res = if let Some(res_bytes) = self.reserved {
-            if data.len() >= 4 && data[0] == 4 {
+            if data.len() >= 4 && (data[0] == 1 || data[0] == 4) {
                 let mut patched = data.to_vec();
                 patched[1] = res_bytes[0];
                 patched[2] = res_bytes[1];
                 patched[3] = res_bytes[2];
+                if patched[0] == 1 && patched.len() == 148 {
+                    let mac1 = compute_mac1(&self.mac1_key, &patched[..116]);
+                    patched[116..132].copy_from_slice(&mac1);
+                }
                 self.tx_socket.send_to(&patched, &self.endpoint)
             } else {
                 self.tx_socket.send_to(data, &self.endpoint)
@@ -394,6 +404,19 @@ impl PacketSource for WgTunnel {
             self.pending_source_registered = false;
         }
     }
+}
+
+fn compute_mac1_key(peer_public: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Blake2s256::new();
+    Digest::update(&mut hash, b"mac1----");
+    Digest::update(&mut hash, peer_public);
+    hash.finalize().into()
+}
+
+fn compute_mac1(mac1_key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut mac = Blake2sMac::new_from_slice(mac1_key).unwrap();
+    Update::update(&mut mac, msg);
+    mac.finalize_fixed().into()
 }
 
 pub fn prepare_outgoing_packet(ipv4_packet: &mut Ipv4Packet, wg_local_ip: u32, max_mss: u16) {

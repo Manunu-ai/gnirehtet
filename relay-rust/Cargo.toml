@@ -18,6 +18,7 @@ rand = "0.7"      # for random TCP sequence number
 ctrlc = { version = "3.0", features = ["termination"] }     # for handling Ctrl+C
 boringtun = "0.7" # userspace WireGuard tunnel (sans-I/O)
 base64 = "0.22"   # for decoding WireGuard keys from .conf
+blake2 = "0.10"   # for recalculating WireGuard mac1 when Reserved bytes are set
 
 [profile.release]
 lto = true     # link-time optimization
