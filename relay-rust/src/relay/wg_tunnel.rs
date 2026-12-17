@@ -361,7 +361,7 @@ impl WgTunnel {
             );
         }
         let res = if let Some(res_bytes) = self.reserved {
-            if data.len() >= 4 {
+            if data.len() >= 4 && data[0] == 4 {
                 let mut patched = data.to_vec();
                 patched[1] = res_bytes[0];
                 patched[2] = res_bytes[1];
