@@ -55,8 +55,8 @@ pub struct WgTunnel {
     pending_to_network: VecDeque<Vec<u8>>,
     pending_to_client: VecDeque<Vec<u8>>,
     pending_source_registered: bool,
-    logged_tx: bool,
-    logged_rx: bool,
+    tx_count: u64,
+    rx_count: u64,
     logged_tunnel_up: bool,
     closed: bool,
 }
@@ -96,8 +96,8 @@ impl WgTunnel {
             pending_to_network: VecDeque::new(),
             pending_to_client: VecDeque::new(),
             pending_source_registered: false,
-            logged_tx: false,
-            logged_rx: false,
+            tx_count: 0,
+            rx_count: 0,
             logged_tunnel_up: false,
             closed: false,
         }));
@@ -205,6 +205,9 @@ impl WgTunnel {
         }
         let ready = event.readiness();
         if ready.is_writable() {
+            if self.tx_count <= 10 {
+                info!(target: TAG, "UDP writable event, pending={}", self.pending_to_network.len());
+            }
             self.flush_pending_udp(selector);
         }
         if !self.closed && ready.is_readable() {
@@ -212,11 +215,12 @@ impl WgTunnel {
             loop {
                 match self.socket.recv_from(&mut udp_buf) {
                     Ok((len, src)) => {
-                        if !self.logged_rx {
-                            self.logged_rx = true;
+                        self.rx_count += 1;
+                        if self.rx_count <= 10 {
                             info!(
                                 target: TAG,
-                                "First WireGuard UDP datagram received ({} bytes from {})",
+                                "WG RX #{}: {} bytes from {}",
+                                self.rx_count,
                                 len,
                                 src
                             );
@@ -314,20 +318,26 @@ impl WgTunnel {
     }
 
     fn send_udp(&mut self, selector: &mut Selector, data: &[u8]) {
-        if !self.logged_tx {
-            self.logged_tx = true;
+        self.tx_count += 1;
+        if self.tx_count <= 10 {
             info!(
                 target: TAG,
-                "Sending first WireGuard UDP packet ({} bytes) to {}",
+                "WG TX #{}: {} bytes to {} (queued={})",
+                self.tx_count,
                 data.len(),
-                self.endpoint
+                self.endpoint,
+                self.pending_to_network.len()
             );
         }
 
         if self.pending_to_network.is_empty() {
             match self.socket.send_to(data, &self.endpoint) {
                 Ok(_) => return,
-                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if self.tx_count <= 10 {
+                        info!(target: TAG, "WG TX #{} returned WouldBlock, queuing", self.tx_count);
+                    }
+                }
                 Err(err) => {
                     warn!(target: TAG, "WireGuard UDP send error: {}", err);
                     return;
