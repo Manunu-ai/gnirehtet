@@ -258,12 +258,18 @@ impl WgTunnel {
         while let Ok((src, mut datagram)) = self.rx_channel.try_recv() {
             self.rx_count += 1;
             if self.rx_count <= 5 {
+                let hex: Vec<String> = datagram
+                    .iter()
+                    .take(32)
+                    .map(|b| format!("{:02x}", b))
+                    .collect();
                 info!(
                     target: TAG,
-                    "WG RX #{}: {} bytes from {}",
+                    "WG RX #{}: {} bytes from {} [{}]",
                     self.rx_count,
                     datagram.len(),
-                    src
+                    src,
+                    hex.join(" ")
                 );
             }
             if self.reserved.is_some() && datagram.len() >= 4 && datagram[0] == 4 {
@@ -367,15 +373,11 @@ impl WgTunnel {
             );
         }
         let res = if let Some(res_bytes) = self.reserved {
-            if data.len() >= 4 && (data[0] == 1 || data[0] == 4) {
+            if data.len() >= 4 && data[0] == 4 {
                 let mut patched = data.to_vec();
                 patched[1] = res_bytes[0];
                 patched[2] = res_bytes[1];
                 patched[3] = res_bytes[2];
-                if patched[0] == 1 && patched.len() == 148 {
-                    let mac1 = compute_mac1(&self.mac1_key, &patched[..116]);
-                    patched[116..132].copy_from_slice(&mac1);
-                }
                 self.tx_socket.send_to(&patched, &self.endpoint)
             } else {
                 self.tx_socket.send_to(data, &self.endpoint)
