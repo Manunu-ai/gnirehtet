@@ -21,6 +21,7 @@ pub const PARAM_ROUTES: u8 = 1 << 2;
 pub const PARAM_PORT: u8 = 1 << 3;
 pub const PARAM_WG_CONFIG: u8 = 1 << 4;
 pub const PARAM_SOCKS_PROXY: u8 = 1 << 5;
+pub const PARAM_DNS_UDP: u8 = 1 << 6;
 
 pub const DEFAULT_PORT: u16 = 31416;
 
@@ -31,6 +32,7 @@ pub struct CommandLineArguments {
     port: u16,
     wg_config: Option<String>,
     socks_proxy: Option<String>,
+    dns_udp: Option<String>,
 }
 
 impl CommandLineArguments {
@@ -42,6 +44,7 @@ impl CommandLineArguments {
         let mut port = 0;
         let mut wg_config = None;
         let mut socks_proxy = None;
+        let mut dns_udp = None;
 
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
@@ -98,6 +101,15 @@ impl CommandLineArguments {
                 } else {
                     return Err(String::from("Missing -x parameter"));
                 }
+            } else if (accepted_parameters & PARAM_DNS_UDP) != 0 && "--dns-udp" == arg {
+                if dns_udp.is_some() {
+                    return Err(String::from("DNS UDP forwarder already set"));
+                }
+                if let Some(value) = iter.next() {
+                    dns_udp = Some(value.into());
+                } else {
+                    return Err(String::from("Missing --dns-udp parameter"));
+                }
             } else if (accepted_parameters & PARAM_SERIAL) != 0 && serial.is_none() {
                 serial = Some(arg);
             } else {
@@ -114,6 +126,7 @@ impl CommandLineArguments {
             port,
             wg_config,
             socks_proxy,
+            dns_udp,
         })
     }
 
@@ -139,6 +152,10 @@ impl CommandLineArguments {
 
     pub fn socks_proxy(&self) -> Option<&str> {
         self.socks_proxy.as_deref()
+    }
+
+    pub fn dns_udp(&self) -> Option<&str> {
+        self.dns_udp.as_deref()
     }
 }
 

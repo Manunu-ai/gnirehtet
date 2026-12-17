@@ -36,6 +36,7 @@ pub struct TunnelServer {
     next_client_id: u32,
     wg_config: Option<WgConfig>,
     socks_proxy: Option<SocketAddr>,
+    dns_udp: Option<SocketAddr>,
 }
 
 impl TunnelServer {
@@ -44,6 +45,7 @@ impl TunnelServer {
         selector: &mut Selector,
         wg_config: Option<WgConfig>,
         socks_proxy: Option<SocketAddr>,
+        dns_udp: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         let tcp_listener = Self::start_socket(port)?;
         let rc = Rc::new(RefCell::new(Self {
@@ -53,6 +55,7 @@ impl TunnelServer {
             next_client_id: 0,
             wg_config,
             socks_proxy,
+            dns_udp,
         }));
 
         // keep a shared reference to this
@@ -111,6 +114,7 @@ impl TunnelServer {
             on_client_closed,
             self.wg_config.as_ref(),
             self.socks_proxy,
+            self.dns_udp,
         )?;
         self.clients.push(client);
         info!(target: TAG, "Client #{} connected", client_id);

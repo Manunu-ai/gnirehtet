@@ -30,6 +30,10 @@ pub fn relay_with_wg(port: u16, wg_config: Option<WgConfig>) -> io::Result<()> {
     Relay::new_with_wg(port, wg_config).run()
 }
 
-pub fn relay_with_socks(port: u16, socks_proxy: Option<SocketAddr>) -> io::Result<()> {
-    Relay::new_with_options(port, None, socks_proxy).run()
+pub fn relay_with_socks(
+    port: u16,
+    socks_proxy: Option<SocketAddr>,
+    dns_udp: Option<SocketAddr>,
+) -> io::Result<()> {
+    Relay::new_with_options(port, None, socks_proxy, dns_udp).run()
 }

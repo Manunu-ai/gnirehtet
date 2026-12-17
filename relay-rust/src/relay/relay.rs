@@ -37,6 +37,7 @@ pub struct Relay {
     port: u16,
     wg_config: Option<WgConfig>,
     socks_proxy: Option<SocketAddr>,
+    dns_udp: Option<SocketAddr>,
 }
 
 impl Relay {
@@ -45,6 +46,7 @@ impl Relay {
             port,
             wg_config: None,
             socks_proxy: None,
+            dns_udp: None,
         }
     }
 
@@ -53,6 +55,7 @@ impl Relay {
             port,
             wg_config,
             socks_proxy: None,
+            dns_udp: None,
         }
     }
 
@@ -60,11 +63,13 @@ impl Relay {
         port: u16,
         wg_config: Option<WgConfig>,
         socks_proxy: Option<SocketAddr>,
+        dns_udp: Option<SocketAddr>,
     ) -> Self {
         Self {
             port,
             wg_config,
             socks_proxy,
+            dns_udp,
         }
     }
 
@@ -75,6 +80,7 @@ impl Relay {
             &mut selector,
             self.wg_config.clone(),
             self.socks_proxy,
+            self.dns_udp,
         )?;
         info!(target: TAG, "Relay server started");
         self.poll_loop(&mut selector, &tunnel_server)

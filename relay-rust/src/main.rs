@@ -159,6 +159,7 @@ impl Command for RunCommand {
             | cli_args::PARAM_PORT
             | cli_args::PARAM_WG_CONFIG
             | cli_args::PARAM_SOCKS_PROXY
+            | cli_args::PARAM_DNS_UDP
     }
 
     fn description(&self) -> &'static str {
@@ -177,6 +178,7 @@ impl Command for RunCommand {
             args.port(),
             args.wg_config(),
             args.socks_proxy(),
+            args.dns_udp(),
         )
     }
 }
@@ -192,6 +194,7 @@ impl Command for AutorunCommand {
             | cli_args::PARAM_PORT
             | cli_args::PARAM_WG_CONFIG
             | cli_args::PARAM_SOCKS_PROXY
+            | cli_args::PARAM_DNS_UDP
     }
 
     fn description(&self) -> &'static str {
@@ -207,6 +210,7 @@ impl Command for AutorunCommand {
             args.port(),
             args.wg_config(),
             args.socks_proxy(),
+            args.dns_udp(),
         )
     }
 }
@@ -348,6 +352,7 @@ impl Command for RelayCommand {
             | cli_args::PARAM_PORT
             | cli_args::PARAM_WG_CONFIG
             | cli_args::PARAM_SOCKS_PROXY
+            | cli_args::PARAM_DNS_UDP
     }
 
     fn description(&self) -> &'static str {
@@ -355,7 +360,12 @@ impl Command for RelayCommand {
     }
 
     fn execute(&self, args: &CommandLineArguments) -> Result<(), CommandExecutionError> {
-        cmd_relay(args.port(), args.wg_config(), args.socks_proxy())?;
+        cmd_relay(
+            args.port(),
+            args.wg_config(),
+            args.socks_proxy(),
+            args.dns_udp(),
+        )?;
         Ok(())
     }
 }
@@ -429,10 +439,12 @@ fn cmd_run(
     port: u16,
     wg_config_path: Option<&str>,
     socks_proxy_raw: Option<&str>,
+    dns_udp_raw: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
     validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
     let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
+    let dns_udp = parse_socks_proxy(dns_udp_raw)?;
     let wg_dns = wg_config
         .as_ref()
         .and_then(|c| c.dns_ipv4())
@@ -455,7 +467,7 @@ fn cmd_run(
     })
     .expect("Error setting Ctrl-C handler");
 
-    cmd_relay_with_options(port, wg_config, socks_proxy)
+    cmd_relay_with_options(port, wg_config, socks_proxy, dns_udp)
 }
 
 fn cmd_autorun(
@@ -464,10 +476,12 @@ fn cmd_autorun(
     port: u16,
     wg_config_path: Option<&str>,
     socks_proxy_raw: Option<&str>,
+    dns_udp_raw: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
     validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
     let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
+    let dns_udp = parse_socks_proxy(dns_udp_raw)?;
     let wg_dns = wg_config
         .as_ref()
         .and_then(|c| c.dns_ipv4())
@@ -486,7 +500,7 @@ fn cmd_autorun(
         });
     }
 
-    cmd_relay_with_options(port, wg_config, socks_proxy)
+    cmd_relay_with_options(port, wg_config, socks_proxy, dns_udp)
 }
 
 fn cmd_start(
@@ -570,26 +584,30 @@ fn cmd_relay(
     port: u16,
     wg_config_path: Option<&str>,
     socks_proxy_raw: Option<&str>,
+    dns_udp_raw: Option<&str>,
 ) -> Result<(), CommandExecutionError> {
     validate_tunnel_options(wg_config_path, socks_proxy_raw)?;
     let wg_config = load_wg_config(wg_config_path)?;
     let socks_proxy = parse_socks_proxy(socks_proxy_raw)?;
-    cmd_relay_with_options(port, wg_config, socks_proxy)
+    let dns_udp = parse_socks_proxy(dns_udp_raw)?;
+    cmd_relay_with_options(port, wg_config, socks_proxy, dns_udp)
 }
 
 fn cmd_relay_with_options(
     port: u16,
     wg_config: Option<relaylib::WgConfig>,
     socks_proxy: Option<SocketAddr>,
+    dns_udp: Option<SocketAddr>,
 ) -> Result<(), CommandExecutionError> {
-    if let Some(proxy) = socks_proxy {
+    if socks_proxy.is_some() || dns_udp.is_some() {
         info!(
             target: TAG,
-            "Starting relay server on port {} (SOCKS5 proxy {})...",
+            "Starting relay server on port {} (SOCKS5={:?}, DNS_UDP={:?})...",
             port,
-            proxy
+            socks_proxy,
+            dns_udp
         );
-        relaylib::relay_with_socks(port, Some(proxy))?;
+        relaylib::relay_with_socks(port, socks_proxy, dns_udp)?;
     } else {
         info!(target: TAG, "Starting relay server on port {}...", port);
         relaylib::relay_with_wg(port, wg_config)?;
@@ -722,6 +740,9 @@ fn append_command_usage(msg: &mut String, command: &dyn Command) {
     }
     if (accepted_parameters & cli_args::PARAM_SOCKS_PROXY) != 0 {
         msg.push_str(" [-x HOST:PORT]");
+    }
+    if (accepted_parameters & cli_args::PARAM_DNS_UDP) != 0 {
+        msg.push_str(" [--dns-udp HOST:PORT]");
     }
     msg.push('\n');
     for desc_line in command.description().split('\n') {

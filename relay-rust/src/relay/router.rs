@@ -36,14 +36,16 @@ pub struct Router {
     // there are typically only few connections per client, HashMap would be less efficient
     connections: Vec<Rc<RefCell<dyn Connection>>>,
     socks_proxy: Option<SocketAddr>,
+    dns_udp: Option<SocketAddr>,
 }
 
 impl Router {
-    pub fn new(socks_proxy: Option<SocketAddr>) -> Self {
+    pub fn new(socks_proxy: Option<SocketAddr>, dns_udp: Option<SocketAddr>) -> Self {
         Self {
             client: Weak::new(),
             connections: Vec::new(),
             socks_proxy,
+            dns_udp,
         }
     }
 
@@ -112,6 +114,7 @@ impl Router {
                     self.client.clone(),
                     ipv4_packet,
                     self.socks_proxy,
+                    self.dns_udp,
                 )?;
                 let index = self.connections.len();
                 self.connections.push(connection);
@@ -127,6 +130,7 @@ impl Router {
         client: Weak<RefCell<Client>>,
         ipv4_packet: &Ipv4Packet,
         socks_proxy: Option<SocketAddr>,
+        dns_udp: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<dyn Connection>>> {
         let (ipv4_header, transport_header) = ipv4_packet.headers();
         let transport_header = transport_header.expect("No transport");
@@ -146,6 +150,7 @@ impl Router {
                 ipv4_header,
                 transport_header,
                 socks_proxy,
+                dns_udp,
             )?),
             p => Err(io::Error::new(
                 io::ErrorKind::Other,

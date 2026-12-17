@@ -139,12 +139,30 @@ impl UdpConnection {
         ipv4_header: Ipv4Header,
         transport_header: TransportHeader,
         socks_proxy: Option<SocketAddr>,
+        dns_udp: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         cx_info!(target: TAG, id, "Open");
         let dst = id.rewritten_destination();
-        let use_socks = socks_proxy.filter(|_| !dst.ip().is_loopback());
-        let (socket, ctrl_stream, socks_state, socks_enabled, interests) = match use_socks {
-            Some(proxy_addr) => {
+        let redirect_dns = if dst.port() == 53 { dns_udp } else { None };
+        let use_socks = if redirect_dns.is_some() {
+            None
+        } else {
+            socks_proxy.filter(|_| !dst.ip().is_loopback())
+        };
+        let (socket, ctrl_stream, socks_state, socks_enabled, interests) = match (redirect_dns, use_socks) {
+            (Some(dns_addr), _) => {
+                let autobind_addr = SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0);
+                let udp = UdpSocket::bind(&autobind_addr)?;
+                udp.connect(dns_addr)?;
+                (
+                    Some(udp),
+                    None,
+                    UdpSocksState::Disabled,
+                    false,
+                    Ready::readable(),
+                )
+            }
+            (None, Some(proxy_addr)) => {
                 let ctrl = TcpStream::connect(&proxy_addr)?;
                 (
                     None,
@@ -154,7 +172,7 @@ impl UdpConnection {
                     Ready::writable(),
                 )
             }
-            None => {
+            (None, None) => {
                 let udp = Self::create_socket(&id)?;
                 (
                     Some(udp),

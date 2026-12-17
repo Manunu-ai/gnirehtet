@@ -127,6 +127,7 @@ impl Client {
         close_listener: Box<dyn CloseListener<Client>>,
         wg_config: Option<&WgConfig>,
         socks_proxy: Option<SocketAddr>,
+        dns_udp: Option<SocketAddr>,
     ) -> io::Result<Rc<RefCell<Self>>> {
         // on start, we are interested only in writing (we must first send the client id)
         let interests = Ready::writable();
@@ -137,7 +138,7 @@ impl Client {
             token: Token(0), // default value, will be set afterwards
             client_to_network: Ipv4PacketBuffer::new(),
             network_to_client: StreamBuffer::new(16 * MAX_PACKET_LENGTH),
-            router: Router::new(socks_proxy),
+            router: Router::new(socks_proxy, dns_udp),
             wg_tunnel: None,
             closed: false,
             close_listener,
