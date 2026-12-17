@@ -57,6 +57,7 @@ pub struct WgTunnel {
     endpoint: SocketAddr,
     wg_local_ip: u32,
     mtu: u16,
+    reserved: Option<[u8; 3]>,
     tunn: Tunn,
     pending_to_client: VecDeque<Vec<u8>>,
     pending_source_registered: bool,
@@ -135,6 +136,7 @@ impl WgTunnel {
             endpoint,
             wg_local_ip: config.local_ipv4_u32(),
             mtu: config.mtu(),
+            reserved: config.reserved(),
             tunn,
             pending_to_client: VecDeque::new(),
             pending_source_registered: false,
@@ -247,7 +249,7 @@ impl WgTunnel {
         }
         // Clear readiness before draining so any datagram pushed concurrently re-arms it
         let _ = self.set_readiness.set_readiness(Ready::empty());
-        while let Ok((src, datagram)) = self.rx_channel.try_recv() {
+        while let Ok((src, mut datagram)) = self.rx_channel.try_recv() {
             self.rx_count += 1;
             if self.rx_count <= 5 {
                 info!(
@@ -257,6 +259,11 @@ impl WgTunnel {
                     datagram.len(),
                     src
                 );
+            }
+            if self.reserved.is_some() && datagram.len() >= 4 {
+                datagram[1] = 0;
+                datagram[2] = 0;
+                datagram[3] = 0;
             }
             self.handle_incoming_udp(selector, src, &datagram);
         }
@@ -353,7 +360,20 @@ impl WgTunnel {
                 self.endpoint
             );
         }
-        if let Err(err) = self.tx_socket.send_to(data, &self.endpoint) {
+        let res = if let Some(res_bytes) = self.reserved {
+            if data.len() >= 4 {
+                let mut patched = data.to_vec();
+                patched[1] = res_bytes[0];
+                patched[2] = res_bytes[1];
+                patched[3] = res_bytes[2];
+                self.tx_socket.send_to(&patched, &self.endpoint)
+            } else {
+                self.tx_socket.send_to(data, &self.endpoint)
+            }
+        } else {
+            self.tx_socket.send_to(data, &self.endpoint)
+        };
+        if let Err(err) = res {
             if err.kind() != io::ErrorKind::WouldBlock {
                 warn!(target: TAG, "WireGuard UDP send error: {}", err);
             }

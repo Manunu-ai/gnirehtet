@@ -33,6 +33,7 @@ pub struct WgConfig {
     preshared_key: Option<[u8; 32]>,
     endpoint: String,
     persistent_keepalive: Option<u16>,
+    reserved: Option<[u8; 3]>,
 }
 
 impl WgConfig {
@@ -60,6 +61,7 @@ impl WgConfig {
         let mut preshared_key: Option<[u8; 32]> = None;
         let mut endpoint: Option<String> = None;
         let mut persistent_keepalive: Option<u16> = Some(DEFAULT_PERSISTENT_KEEPALIVE);
+        let mut reserved: Option<[u8; 3]> = None;
 
         for (line_idx, raw_line) in content.lines().enumerate() {
             let line = strip_comment(raw_line).trim();
@@ -129,6 +131,9 @@ impl WgConfig {
                             .map_err(|_| format!("Invalid PersistentKeepalive: {}", val))?;
                         persistent_keepalive = if secs == 0 { None } else { Some(secs) };
                     }
+                    "reserved" => {
+                        reserved = Some(parse_reserved(val)?);
+                    }
                     _ => {}
                 },
                 Section::None | Section::Other => {}
@@ -145,6 +150,7 @@ impl WgConfig {
             preshared_key,
             endpoint: endpoint.ok_or_else(|| String::from("Missing [Peer] Endpoint"))?,
             persistent_keepalive,
+            reserved,
         })
     }
 
@@ -182,6 +188,10 @@ impl WgConfig {
 
     pub fn persistent_keepalive(&self) -> Option<u16> {
         self.persistent_keepalive
+    }
+
+    pub fn reserved(&self) -> Option<[u8; 3]> {
+        self.reserved
     }
 
     pub fn resolve_endpoint(&self) -> io::Result<SocketAddr> {
@@ -253,6 +263,33 @@ fn filter_ipv4_list(val: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_reserved(val: &str) -> Result<[u8; 3], String> {
+    let trimmed = val.trim();
+    if trimmed.contains(',') {
+        let parts: Vec<&str> = trimmed.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            return Err(format!("Reserved must have 3 comma-separated bytes: {}", val));
+        }
+        let mut out = [0u8; 3];
+        for (i, p) in parts.iter().enumerate() {
+            out[i] = p
+                .parse::<u8>()
+                .map_err(|_| format!("Invalid Reserved byte '{}'", p))?;
+        }
+        return Ok(out);
+    }
+    let bytes = STANDARD
+        .decode(trimmed)
+        .map_err(|_| format!("Invalid Reserved value (expected 3 bytes or base64): {}", val))?;
+    if bytes.len() != 3 {
+        return Err(format!(
+            "Invalid Reserved length: expected 3 bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok([bytes[0], bytes[1], bytes[2]])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +353,14 @@ PersistentKeepalive = 15
     fn test_invalid_base64_key() {
         let conf = "[Interface]\nPrivateKey = not_valid\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\nEndpoint = 1.2.3.4:51820";
         assert!(WgConfig::parse(conf).is_err());
+    }
+
+    #[test]
+    fn test_parse_reserved_bytes_and_base64() {
+        let conf_csv = format!("{}\nReserved = 79, 72, 12\n", SAMPLE_WARP_CONF);
+        assert_eq!(Some([79, 72, 12]), WgConfig::parse(&conf_csv).unwrap().reserved());
+
+        let conf_b64 = format!("{}\nReserved = T0gM\n", SAMPLE_WARP_CONF);
+        assert_eq!(Some([79, 72, 12]), WgConfig::parse(&conf_b64).unwrap().reserved());
     }
 }
