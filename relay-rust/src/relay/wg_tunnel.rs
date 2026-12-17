@@ -18,14 +18,18 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use byteorder::{BigEndian, ByteOrder};
 use log::*;
-use mio::net::UdpSocket;
-use mio::{Event, PollOpt, Ready, Token};
+use mio::{Event, PollOpt, Ready, Registration, SetReadiness, Token};
 use std::cell::RefCell;
 use std::cmp::min;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use super::client::{Client, ClientChannel};
 use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
@@ -40,19 +44,20 @@ const TAG: &str = "WgTunnel";
 const ANDROID_VPN_IP: u32 = 0x0a00_0002;
 const WG_OVERHEAD_BUFFER: usize = 256;
 const MAX_PENDING_TO_CLIENT: usize = 256;
-const MAX_PENDING_TO_NETWORK: usize = 256;
 
 pub struct WgTunnel {
     self_weak: Weak<RefCell<WgTunnel>>,
     client: Weak<RefCell<Client>>,
-    socket: UdpSocket,
-    interests: Ready,
+    tx_socket: UdpSocket,
+    registration: Registration,
+    set_readiness: SetReadiness,
+    rx_channel: Receiver<(SocketAddr, Vec<u8>)>,
+    rx_closed: Arc<AtomicBool>,
     token: Token,
     endpoint: SocketAddr,
     wg_local_ip: u32,
     mtu: u16,
     tunn: Tunn,
-    pending_to_network: VecDeque<Vec<u8>>,
     pending_to_client: VecDeque<Vec<u8>>,
     pending_source_registered: bool,
     tx_count: u64,
@@ -69,7 +74,9 @@ impl WgTunnel {
     ) -> io::Result<Rc<RefCell<Self>>> {
         let endpoint = config.resolve_endpoint()?;
         let bind_addr: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
-        let socket = UdpSocket::bind(&bind_addr)?;
+        let tx_socket = UdpSocket::bind(&bind_addr)?;
+        let rx_socket = tx_socket.try_clone()?;
+        rx_socket.set_read_timeout(Some(Duration::from_millis(500)))?;
 
         let private_key = StaticSecret::from(config.private_key());
         let peer_public = PublicKey::from(config.peer_public_key());
@@ -82,18 +89,53 @@ impl WgTunnel {
             None,
         );
 
-        let interests = Ready::readable();
+        let (registration, set_readiness) = Registration::new2();
+        let (rx_sender, rx_channel) = mpsc::channel();
+        let rx_closed = Arc::new(AtomicBool::new(false));
+
+        let thread_closed = rx_closed.clone();
+        let thread_readiness = set_readiness.clone();
+        thread::Builder::new()
+            .name(String::from("wg-udp-rx"))
+            .spawn(move || {
+                let mut buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
+                while !thread_closed.load(Ordering::Relaxed) {
+                    match rx_socket.recv_from(&mut buf) {
+                        Ok((len, src)) => {
+                            if rx_sender.send((src, buf[..len].to_vec())).is_err() {
+                                break;
+                            }
+                            let _ = thread_readiness.set_readiness(Ready::readable());
+                        }
+                        Err(ref err)
+                            if err.kind() == io::ErrorKind::WouldBlock
+                                || err.kind() == io::ErrorKind::TimedOut =>
+                        {
+                            continue;
+                        }
+                        Err(err) => {
+                            if !thread_closed.load(Ordering::Relaxed) {
+                                warn!(target: TAG, "WireGuard UDP recv error: {}", err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })?;
+
         let rc = Rc::new(RefCell::new(Self {
             self_weak: Weak::new(),
             client,
-            socket,
-            interests,
+            tx_socket,
+            registration,
+            set_readiness,
+            rx_channel,
+            rx_closed,
             token: Token(0),
             endpoint,
             wg_local_ip: config.local_ipv4_u32(),
             mtu: config.mtu(),
             tunn,
-            pending_to_network: VecDeque::new(),
             pending_to_client: VecDeque::new(),
             pending_source_registered: false,
             tx_count: 0,
@@ -110,9 +152,9 @@ impl WgTunnel {
             let handler =
                 move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
             let token = selector.register(
-                &self_ref.socket,
+                &self_ref.registration,
                 handler,
-                interests,
+                Ready::readable(),
                 PollOpt::level(),
             )?;
             self_ref.token = token;
@@ -192,48 +234,31 @@ impl WgTunnel {
             return;
         }
         self.closed = true;
-        if let Err(err) = selector.deregister(&self.socket, self.token) {
-            warn!(target: TAG, "Fail to deregister WireGuard UDP socket: {:?}", err);
+        self.rx_closed.store(true, Ordering::Relaxed);
+        if let Err(err) = selector.deregister(&self.registration, self.token) {
+            warn!(target: TAG, "Fail to deregister WireGuard registration: {:?}", err);
         }
-        self.pending_to_network.clear();
         self.pending_to_client.clear();
     }
 
     fn on_ready(&mut self, selector: &mut Selector, event: Event) {
-        if self.closed {
+        if self.closed || !event.readiness().is_readable() {
             return;
         }
-        let ready = event.readiness();
-        if ready.is_writable() {
-            if self.tx_count <= 10 {
-                info!(target: TAG, "UDP writable event, pending={}", self.pending_to_network.len());
+        // Clear readiness before draining so any datagram pushed concurrently re-arms it
+        let _ = self.set_readiness.set_readiness(Ready::empty());
+        while let Ok((src, datagram)) = self.rx_channel.try_recv() {
+            self.rx_count += 1;
+            if self.rx_count <= 5 {
+                info!(
+                    target: TAG,
+                    "WG RX #{}: {} bytes from {}",
+                    self.rx_count,
+                    datagram.len(),
+                    src
+                );
             }
-            self.flush_pending_udp(selector);
-        }
-        if !self.closed && ready.is_readable() {
-            let mut udp_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
-            loop {
-                match self.socket.recv_from(&mut udp_buf) {
-                    Ok((len, src)) => {
-                        self.rx_count += 1;
-                        if self.rx_count <= 10 {
-                            info!(
-                                target: TAG,
-                                "WG RX #{}: {} bytes from {}",
-                                self.rx_count,
-                                len,
-                                src
-                            );
-                        }
-                        self.handle_incoming_udp(selector, src, &udp_buf[..len]);
-                    }
-                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(err) => {
-                        warn!(target: TAG, "WireGuard UDP recv error: {}", err);
-                        break;
-                    }
-                }
-            }
+            self.handle_incoming_udp(selector, src, &datagram);
         }
     }
 
@@ -317,69 +342,20 @@ impl WgTunnel {
         }
     }
 
-    fn send_udp(&mut self, selector: &mut Selector, data: &[u8]) {
+    fn send_udp(&mut self, _selector: &mut Selector, data: &[u8]) {
         self.tx_count += 1;
-        if self.tx_count <= 10 {
+        if self.tx_count <= 5 {
             info!(
                 target: TAG,
-                "WG TX #{}: {} bytes to {} (queued={})",
+                "WG TX #{}: {} bytes to {}",
                 self.tx_count,
                 data.len(),
-                self.endpoint,
-                self.pending_to_network.len()
+                self.endpoint
             );
         }
-
-        if self.pending_to_network.is_empty() {
-            match self.socket.send_to(data, &self.endpoint) {
-                Ok(_) => return,
-                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if self.tx_count <= 10 {
-                        info!(target: TAG, "WG TX #{} returned WouldBlock, queuing", self.tx_count);
-                    }
-                }
-                Err(err) => {
-                    warn!(target: TAG, "WireGuard UDP send error: {}", err);
-                    return;
-                }
-            }
-        }
-
-        if self.pending_to_network.len() >= MAX_PENDING_TO_NETWORK {
-            self.pending_to_network.pop_front();
-        }
-        self.pending_to_network.push_back(data.to_vec());
-        self.update_interests(selector);
-    }
-
-    fn flush_pending_udp(&mut self, selector: &mut Selector) {
-        while let Some(front) = self.pending_to_network.front() {
-            match self.socket.send_to(front, &self.endpoint) {
-                Ok(_) => {
-                    self.pending_to_network.pop_front();
-                }
-                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    warn!(target: TAG, "WireGuard UDP flush error: {}", err);
-                    self.pending_to_network.pop_front();
-                }
-            }
-        }
-        self.update_interests(selector);
-    }
-
-    fn update_interests(&mut self, selector: &mut Selector) {
-        let ready = if self.pending_to_network.is_empty() {
-            Ready::readable()
-        } else {
-            Ready::readable() | Ready::writable()
-        };
-        if self.interests != ready {
-            self.interests = ready;
-            if let Err(err) =
-                selector.reregister(&self.socket, self.token, ready, PollOpt::level())
-            {
-                warn!(target: TAG, "Cannot reregister WireGuard UDP socket: {:?}", err);
+        if let Err(err) = self.tx_socket.send_to(data, &self.endpoint) {
+            if err.kind() != io::ErrorKind::WouldBlock {
+                warn!(target: TAG, "WireGuard UDP send error: {}", err);
             }
         }
     }
