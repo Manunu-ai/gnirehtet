@@ -389,9 +389,9 @@ impl Client {
         self.router.clean_expired_connections(selector);
     }
 
-    pub fn tick_tunnel(&mut self) {
+    pub fn tick_tunnel(&mut self, selector: &mut Selector) {
         if let Some(ref wg) = self.wg_tunnel {
-            wg.borrow_mut().tick();
+            wg.borrow_mut().tick(selector);
         }
     }
 

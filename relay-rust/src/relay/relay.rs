@@ -81,9 +81,10 @@ impl Relay {
             if now >= next_cleaning_deadline {
                 tunnel_server.borrow_mut().clean_up(selector);
                 next_cleaning_deadline = now + CLEANING_INTERVAL_SECONDS;
-            } else if wg_enabled {
-                tunnel_server.borrow_mut().tick_tunnels();
-            } else if events.is_empty() {
+            }
+            if wg_enabled {
+                tunnel_server.borrow_mut().tick_tunnels(selector);
+            } else if events.is_empty() && now < next_cleaning_deadline {
                 debug!(
                     target: TAG,
                     "Spurious wakeup: poll() returned without any event"

@@ -40,18 +40,24 @@ const TAG: &str = "WgTunnel";
 const ANDROID_VPN_IP: u32 = 0x0a00_0002;
 const WG_OVERHEAD_BUFFER: usize = 256;
 const MAX_PENDING_TO_CLIENT: usize = 256;
+const MAX_PENDING_TO_NETWORK: usize = 256;
 
 pub struct WgTunnel {
     self_weak: Weak<RefCell<WgTunnel>>,
     client: Weak<RefCell<Client>>,
     socket: UdpSocket,
+    interests: Ready,
     token: Token,
     endpoint: SocketAddr,
     wg_local_ip: u32,
     mtu: u16,
     tunn: Tunn,
+    pending_to_network: VecDeque<Vec<u8>>,
     pending_to_client: VecDeque<Vec<u8>>,
     pending_source_registered: bool,
+    logged_tx: bool,
+    logged_rx: bool,
+    logged_tunnel_up: bool,
     closed: bool,
 }
 
@@ -76,17 +82,23 @@ impl WgTunnel {
             None,
         );
 
+        let interests = Ready::readable();
         let rc = Rc::new(RefCell::new(Self {
             self_weak: Weak::new(),
             client,
             socket,
+            interests,
             token: Token(0),
             endpoint,
             wg_local_ip: config.local_ipv4_u32(),
             mtu: config.mtu(),
             tunn,
+            pending_to_network: VecDeque::new(),
             pending_to_client: VecDeque::new(),
             pending_source_registered: false,
+            logged_tx: false,
+            logged_rx: false,
+            logged_tunnel_up: false,
             closed: false,
         }));
 
@@ -100,7 +112,7 @@ impl WgTunnel {
             let token = selector.register(
                 &self_ref.socket,
                 handler,
-                Ready::readable(),
+                interests,
                 PollOpt::level(),
             )?;
             self_ref.token = token;
@@ -115,7 +127,7 @@ impl WgTunnel {
         );
 
         // Initiate WireGuard handshake immediately so the tunnel is ready for traffic
-        rc.borrow_mut().tick();
+        rc.borrow_mut().tick(selector);
         Ok(rc)
     }
 
@@ -148,7 +160,7 @@ impl WgTunnel {
         let mut out_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
         match self.tunn.encapsulate(ipv4_packet.raw(), &mut out_buf) {
             TunnResult::WriteToNetwork(wg_bytes) => {
-                self.send_udp(wg_bytes);
+                self.send_udp(selector, wg_bytes);
             }
             TunnResult::Done => {}
             TunnResult::Err(err) => {
@@ -158,14 +170,14 @@ impl WgTunnel {
         }
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, selector: &mut Selector) {
         if self.closed {
             return;
         }
         let mut out_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
         match self.tunn.update_timers(&mut out_buf) {
             TunnResult::WriteToNetwork(wg_bytes) => {
-                self.send_udp(wg_bytes);
+                self.send_udp(selector, wg_bytes);
             }
             TunnResult::Done => {}
             TunnResult::Err(err) => {
@@ -183,24 +195,39 @@ impl WgTunnel {
         if let Err(err) = selector.deregister(&self.socket, self.token) {
             warn!(target: TAG, "Fail to deregister WireGuard UDP socket: {:?}", err);
         }
+        self.pending_to_network.clear();
         self.pending_to_client.clear();
     }
 
     fn on_ready(&mut self, selector: &mut Selector, event: Event) {
-        if self.closed || !event.readiness().is_readable() {
+        if self.closed {
             return;
         }
-
-        let mut udp_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
-        loop {
-            match self.socket.recv_from(&mut udp_buf) {
-                Ok((len, src)) => {
-                    self.handle_incoming_udp(selector, src, &udp_buf[..len]);
-                }
-                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    warn!(target: TAG, "WireGuard UDP recv error: {}", err);
-                    break;
+        let ready = event.readiness();
+        if ready.is_writable() {
+            self.flush_pending_udp(selector);
+        }
+        if !self.closed && ready.is_readable() {
+            let mut udp_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
+            loop {
+                match self.socket.recv_from(&mut udp_buf) {
+                    Ok((len, src)) => {
+                        if !self.logged_rx {
+                            self.logged_rx = true;
+                            info!(
+                                target: TAG,
+                                "First WireGuard UDP datagram received ({} bytes from {})",
+                                len,
+                                src
+                            );
+                        }
+                        self.handle_incoming_udp(selector, src, &udp_buf[..len]);
+                    }
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        warn!(target: TAG, "WireGuard UDP recv error: {}", err);
+                        break;
+                    }
                 }
             }
         }
@@ -215,11 +242,19 @@ impl WgTunnel {
         loop {
             match res {
                 TunnResult::WriteToNetwork(wg_bytes) => {
-                    self.send_udp(wg_bytes);
+                    self.send_udp(selector, wg_bytes);
                     // Drain any handshake responses or queued packets waiting in boringtun
                     res = self.tunn.decapsulate(None, &[], &mut dec_buf);
                 }
                 TunnResult::WriteToTunnelV4(ip_bytes, _) => {
+                    if !self.logged_tunnel_up {
+                        self.logged_tunnel_up = true;
+                        info!(
+                            target: TAG,
+                            "WireGuard tunnel active! First decrypted IPv4 packet ({} bytes)",
+                            ip_bytes.len()
+                        );
+                    }
                     self.forward_to_client(selector, ip_bytes);
                     break;
                 }
@@ -229,7 +264,7 @@ impl WgTunnel {
                 }
                 TunnResult::Done => break,
                 TunnResult::Err(err) => {
-                    debug!(target: TAG, "WireGuard decapsulate error: {:?}", err);
+                    warn!(target: TAG, "WireGuard decapsulate error: {:?}", err);
                     break;
                 }
             }
@@ -278,10 +313,63 @@ impl WgTunnel {
         }
     }
 
-    fn send_udp(&self, data: &[u8]) {
-        if let Err(err) = self.socket.send_to(data, &self.endpoint) {
-            if err.kind() != io::ErrorKind::WouldBlock {
-                warn!(target: TAG, "WireGuard UDP send error: {}", err);
+    fn send_udp(&mut self, selector: &mut Selector, data: &[u8]) {
+        if !self.logged_tx {
+            self.logged_tx = true;
+            info!(
+                target: TAG,
+                "Sending first WireGuard UDP packet ({} bytes) to {}",
+                data.len(),
+                self.endpoint
+            );
+        }
+
+        if self.pending_to_network.is_empty() {
+            match self.socket.send_to(data, &self.endpoint) {
+                Ok(_) => return,
+                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    warn!(target: TAG, "WireGuard UDP send error: {}", err);
+                    return;
+                }
+            }
+        }
+
+        if self.pending_to_network.len() >= MAX_PENDING_TO_NETWORK {
+            self.pending_to_network.pop_front();
+        }
+        self.pending_to_network.push_back(data.to_vec());
+        self.update_interests(selector);
+    }
+
+    fn flush_pending_udp(&mut self, selector: &mut Selector) {
+        while let Some(front) = self.pending_to_network.front() {
+            match self.socket.send_to(front, &self.endpoint) {
+                Ok(_) => {
+                    self.pending_to_network.pop_front();
+                }
+                Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    warn!(target: TAG, "WireGuard UDP flush error: {}", err);
+                    self.pending_to_network.pop_front();
+                }
+            }
+        }
+        self.update_interests(selector);
+    }
+
+    fn update_interests(&mut self, selector: &mut Selector) {
+        let ready = if self.pending_to_network.is_empty() {
+            Ready::readable()
+        } else {
+            Ready::readable() | Ready::writable()
+        };
+        if self.interests != ready {
+            self.interests = ready;
+            if let Err(err) =
+                selector.reregister(&self.socket, self.token, ready, PollOpt::level())
+            {
+                warn!(target: TAG, "Cannot reregister WireGuard UDP socket: {:?}", err);
             }
         }
     }

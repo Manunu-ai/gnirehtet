@@ -132,9 +132,9 @@ impl TunnelServer {
         }
     }
 
-    pub fn tick_tunnels(&mut self) {
+    pub fn tick_tunnels(&mut self, selector: &mut Selector) {
         for client in &self.clients {
-            client.borrow_mut().tick_tunnel();
+            client.borrow_mut().tick_tunnel(selector);
         }
     }
 }
