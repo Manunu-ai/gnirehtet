@@ -66,6 +66,7 @@ pub struct WgTunnel {
     pending_source_registered: bool,
     tx_count: u64,
     rx_count: u64,
+    ip_tx_count: u64,
     logged_tunnel_up: bool,
     closed: bool,
 }
@@ -148,6 +149,7 @@ impl WgTunnel {
             pending_source_registered: false,
             tx_count: 0,
             rx_count: 0,
+            ip_tx_count: 0,
             logged_tunnel_up: false,
             closed: false,
         }));
@@ -207,6 +209,28 @@ impl WgTunnel {
         let max_mss = self.mtu.saturating_sub(40);
         prepare_outgoing_packet(ipv4_packet, self.wg_local_ip, max_mss);
 
+        self.ip_tx_count += 1;
+        let hdr = ipv4_packet.ipv4_header_data();
+        let src_ip = Ipv4Addr::from(hdr.source());
+        let dst_ip = Ipv4Addr::from(hdr.destination());
+        let dst_u32 = hdr.destination();
+        if self.ip_tx_count <= 10
+            || dst_u32 == 0x0a02_0001
+            || dst_u32 == 0x0101_0101
+            || dst_u32 == 0x36ad_28e8
+        {
+            info!(
+                target: TAG,
+                "OUT IP #{}: {} -> {} proto={:?} len={} ip_cksum={:04x}",
+                self.ip_tx_count,
+                src_ip,
+                dst_ip,
+                hdr.protocol(),
+                ipv4_packet.length(),
+                internet_checksum(&ipv4_packet.raw()[..hdr.header_length() as usize])
+            );
+        }
+
         let mut out_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
         match self.tunn.encapsulate(ipv4_packet.raw(), &mut out_buf) {
             TunnResult::WriteToNetwork(wg_bytes) => {
@@ -257,7 +281,7 @@ impl WgTunnel {
         let _ = self.set_readiness.set_readiness(Ready::empty());
         while let Ok((src, mut datagram)) = self.rx_channel.try_recv() {
             self.rx_count += 1;
-            if self.rx_count <= 5 {
+            if self.rx_count <= 20 {
                 let hex: Vec<String> = datagram
                     .iter()
                     .take(32)
@@ -363,13 +387,15 @@ impl WgTunnel {
 
     fn send_udp(&mut self, _selector: &mut Selector, data: &[u8]) {
         self.tx_count += 1;
-        if self.tx_count <= 5 {
+        if self.tx_count <= 15 {
+            let hex: Vec<String> = data.iter().take(16).map(|b| format!("{:02x}", b)).collect();
             info!(
                 target: TAG,
-                "WG TX #{}: {} bytes to {}",
+                "WG TX #{}: {} bytes to {} [{}]",
                 self.tx_count,
                 data.len(),
-                self.endpoint
+                self.endpoint,
+                hex.join(" ")
             );
         }
         let res = if let Some(res_bytes) = self.reserved {
