@@ -214,29 +214,60 @@ impl WgTunnel {
         let src_ip = Ipv4Addr::from(hdr.source());
         let dst_ip = Ipv4Addr::from(hdr.destination());
         let dst_u32 = hdr.destination();
-        if self.ip_tx_count <= 10
+        let log_this = self.ip_tx_count <= 3
             || dst_u32 == 0x0a02_0001
             || dst_u32 == 0x0101_0101
-            || dst_u32 == 0x36ad_28e8
-        {
+            || dst_u32 == 0x36ad_28e8;
+        if log_this {
+            let raw_pkt = ipv4_packet.raw();
+            let ihl = hdr.header_length() as usize;
+            let l4_cksum = if raw_pkt.len() > ihl {
+                internet_checksum(&raw_pkt[ihl..])
+            } else {
+                0xffff
+            };
+            let hex_dump: Vec<String> = raw_pkt.iter().take(64).map(|b| format!("{:02x}", b)).collect();
             info!(
                 target: TAG,
-                "OUT IP #{}: {} -> {} proto={:?} len={} ip_cksum={:04x}",
+                "OUT IP #{}: {} -> {} proto={:?} len={} ip_cksum={:04x} l4_cksum={:04x} [{}]",
                 self.ip_tx_count,
                 src_ip,
                 dst_ip,
                 hdr.protocol(),
                 ipv4_packet.length(),
-                internet_checksum(&ipv4_packet.raw()[..hdr.header_length() as usize])
+                internet_checksum(&raw_pkt[..ihl]),
+                l4_cksum,
+                hex_dump.join(" ")
             );
         }
 
+        // Pad plaintext IPv4 packet to 16-byte boundary per WireGuard spec section 5.4.6
+        let raw = ipv4_packet.raw();
+        let padded_len = (raw.len() + 15) & !15;
+        let mut padded = Vec::with_capacity(padded_len);
+        padded.extend_from_slice(raw);
+        padded.resize(padded_len, 0);
+
         let mut out_buf = [0u8; MAX_PACKET_LENGTH + WG_OVERHEAD_BUFFER];
-        match self.tunn.encapsulate(ipv4_packet.raw(), &mut out_buf) {
+        match self.tunn.encapsulate(&padded, &mut out_buf) {
             TunnResult::WriteToNetwork(wg_bytes) => {
+                if log_this {
+                    let hex: Vec<String> = wg_bytes.iter().take(16).map(|b| format!("{:02x}", b)).collect();
+                    info!(
+                        target: TAG,
+                        "  -> WG ENCAP for IP #{}: {} bytes [{}]",
+                        self.ip_tx_count,
+                        wg_bytes.len(),
+                        hex.join(" ")
+                    );
+                }
                 self.send_udp(selector, wg_bytes);
             }
-            TunnResult::Done => {}
+            TunnResult::Done => {
+                if log_this {
+                    info!(target: TAG, "  -> WG ENCAP for IP #{}: queued (Done)", self.ip_tx_count);
+                }
+            }
             TunnResult::Err(err) => {
                 warn!(target: TAG, "WireGuard encapsulate error: {:?}", err);
             }
